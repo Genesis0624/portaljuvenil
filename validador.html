@@ -20,11 +20,26 @@
       <div class="ab-right"></div>
     </header>
     <div class="pin-screen" style="padding-top:20px">
-      <div class="brand">IMP<span>A</span>RABLE</div>
+      <div class="brand"><span data-marca>IMP<span>A</span>RABLE</span></div>
       <p class="sub">PIN de administrador</p>
       <div class="pin-dots" id="pin-dots"><span class="d"></span><span class="d"></span><span class="d"></span><span class="d"></span></div>
       <div class="keypad" id="keypad"></div>
-      <p class="pin-help">El PIN de administrador lo gestiona la directiva.</p>
+      <p class="pin-help">Escribe tu PIN y pulsa <b>Entrar</b>. El PIN de administrador lo gestiona la directiva.</p>
+    </div>
+  </section>
+
+  <!-- ====== CAMBIAR PIN DE DIRECTIVA ====== -->
+  <section id="screen-cambiar" class="hide" style="display:flex;flex-direction:column;flex:1;background:var(--azul-profundo)">
+    <header class="appbar appbar--dark">
+      <button class="iconbtn" id="cambiar-back"></button>
+      <div class="ab-title"><div class="ab-crumb">Directiva</div><div class="ab-where">Cambiar PIN de directiva</div></div>
+      <div class="ab-right"></div>
+    </header>
+    <div class="pin-screen" style="padding-top:20px;max-width:360px;margin:0 auto;width:100%">
+      <p class="sub" id="cambiar-motivo">Elige un PIN nuevo de 6 a 8 dígitos. No lo compartas con los secretarios ni los líderes.</p>
+      <input class="input" id="pin-nuevo" type="password" inputmode="numeric" maxlength="8" placeholder="PIN nuevo (6 a 8 dígitos)" style="margin-top:12px">
+      <input class="input" id="pin-nuevo2" type="password" inputmode="numeric" maxlength="8" placeholder="Repite el PIN nuevo" style="margin-top:10px">
+      <button class="btn btn--gold" id="pin-guardar" style="margin-top:16px">Guardar PIN nuevo</button>
     </div>
   </section>
 
@@ -127,6 +142,8 @@
         <div class="lt-group-head"><span class="left" id="h-equipos"></span></div>
         <p class="muted" style="font-size:12.5px;color:var(--light-dim);margin:0 4px 14px">Asigna el líder de cada grupo y su código de acceso. Si alguien olvida su PIN o código, restablécelo aquí.</p>
         <div id="equipos-list"></div>
+        <p class="muted" style="font-size:12.5px;color:var(--light-dim);margin:18px 4px 8px">Los equipos creados desde la pantalla del secretario quedan <b>inactivos</b> hasta que los actives aquí.</p>
+        <button class="tr-edit" id="btn-cambiar-pin" style="margin:6px 4px">Cambiar PIN de directiva</button>
       </div>
 
       <!-- Feedback -->
@@ -184,19 +201,58 @@
 
   /* ---------- PIN ---------- */
   let pin = '', adminPin = '', interDir = [];
-  const keys = ['1','2','3','4','5','6','7','8','9','','0','⌫'];
-  $('keypad').innerHTML = keys.map(k => k===''?'<span></span>':k==='⌫'?'<button class="key key--fn" data-k="del">Borrar</button>':`<button class="key" data-k="${k}">${k}</button>`).join('');
-  function paintDots(){ document.querySelectorAll('#pin-dots .d').forEach((d,i)=>d.classList.toggle('on', i<pin.length)); }
+  // El PIN de directiva puede tener de 4 (antiguo) a 8 dígitos: se envía con "Entrar".
+  const keys = ['1','2','3','4','5','6','7','8','9','ok','0','⌫'];
+  $('keypad').innerHTML = keys.map(k => k==='ok'?'<button class="key key--fn" data-k="ok">Entrar</button>':k==='⌫'?'<button class="key key--fn" data-k="del">Borrar</button>':`<button class="key" data-k="${k}">${k}</button>`).join('');
+  function paintDots(){ const n = Math.max(4, pin.length); $('pin-dots').innerHTML = Array.from({length:n}, (_,i)=>`<span class="d ${i<pin.length?'on':''}"></span>`).join(''); }
+  let verificando = false;
   $('keypad').addEventListener('click', async (e) => {
-    const b = e.target.closest('.key'); if (!b) return;
-    if (b.dataset.k === 'del') pin = pin.slice(0,-1); else if (pin.length < 4) pin += b.dataset.k;
+    const b = e.target.closest('.key'); if (!b || verificando) return;
+    if (b.dataset.k === 'del') pin = pin.slice(0,-1);
+    else if (b.dataset.k !== 'ok') { if (pin.length < 8) pin += b.dataset.k; }
     paintDots();
-    if (pin.length === 4) {
-      const ok = await API.verificarPinValidador(pin);
-      if (ok) { adminPin = pin; enter(); }
-      else { $('pin-dots').classList.add('err'); setTimeout(()=>{ $('pin-dots').classList.remove('err'); pin=''; paintDots(); }, 450); }
-    }
+    if (b.dataset.k !== 'ok') return;
+    if (pin.length < 4) return toast('El PIN tiene al menos 4 dígitos');
+    verificando = true;
+    const ok = await API.verificarPinValidador(pin);
+    verificando = false;
+    if (ok) { adminPin = pin; if (API.debeCambiarPinDirectiva()) abrirCambiarPin(true); else enter(); }
+    else { if (API.ultimoError()) toast(API.ultimoError()); $('pin-dots').classList.add('err'); setTimeout(()=>{ $('pin-dots').classList.remove('err'); pin=''; paintDots(); }, 450); }
   });
+
+  /* ---------- Cambiar PIN de directiva ---------- */
+  let cambioObligatorio = false;
+  function abrirCambiarPin(obligatorio) {
+    cambioObligatorio = obligatorio;
+    $('cambiar-motivo').textContent = obligatorio
+      ? 'Estás usando el PIN de fábrica, que es público. Por seguridad, elige uno nuevo de 6 a 8 dígitos antes de continuar.'
+      : 'Elige un PIN nuevo de 6 a 8 dígitos. No lo compartas con los secretarios ni los líderes.';
+    $('pin-nuevo').value = ''; $('pin-nuevo2').value = '';
+    ['screen-pin','screen-main'].forEach(id => $(id).classList.add('hide'));
+    $('screen-cambiar').classList.remove('hide');
+  }
+  $('cambiar-back').innerHTML = ICON.back;
+  $('cambiar-back').addEventListener('click', () => {
+    $('screen-cambiar').classList.add('hide');
+    if (cambioObligatorio) { pin=''; paintDots(); $('screen-pin').classList.remove('hide'); }
+    else $('screen-main').classList.remove('hide');
+  });
+  $('btn-cambiar-pin').addEventListener('click', () => abrirCambiarPin(false));
+  $('pin-guardar').addEventListener('click', async () => {
+    const a = $('pin-nuevo').value.trim(), b = $('pin-nuevo2').value.trim();
+    if (!/^\d{6,8}$/.test(a)) return toast('El PIN nuevo debe tener de 6 a 8 dígitos');
+    if (a !== b) return toast('Los dos PIN no coinciden');
+    $('pin-guardar').disabled = true;
+    const r = await API.cambiarPinDirectiva(a);
+    $('pin-guardar').disabled = false;
+    if (!r || r.error) return toast((r && r.error) || 'No se pudo cambiar el PIN');
+    adminPin = a; toast('PIN de directiva actualizado');
+    $('screen-cambiar').classList.add('hide');
+    if (cambioObligatorio) enter(); else $('screen-main').classList.remove('hide');
+  });
+  // Errores del servidor en cualquier acción (PIN vencido, bloqueo, etc.).
+  window.addEventListener('imparable:error', (ev) => toast(ev.detail));
+
   function enter() {
     $('screen-pin').classList.add('hide'); $('screen-main').classList.remove('hide');
     renderPendList(); renderRevisados(); renderHistorial(); renderReto(); fillEquipos(); renderEquipos(); renderFeedback();
@@ -488,6 +544,7 @@
           <input class="input" id="lidnom-${id}" value="${eq.lider_nombre || ''}" placeholder="Ej. Miriam Acosta">
           <label class="tr-lbl">Código del líder</label>
           <input class="input" id="lidpin-${id}" inputmode="numeric" maxlength="4" value="${eq.pin_lider || ''}" placeholder="4 dígitos (vacío = no cambiar)">
+          <label class="tr-lbl"><input type="checkbox" id="activo-${id}" ${eq.activo ? 'checked' : ''}> Equipo activo (sale en el ranking y puede registrar)</label>
           <span class="tr-actions">
             <button class="tr-edit tr-edit--primary" data-save="${id}">Guardar</button>
             <button class="tr-edit" data-cancel="1">Cancelar</button>
@@ -502,7 +559,7 @@
       if (pinSec && !/^\d{4}$/.test(pinSec)) return toast('El PIN del secretario debe ser de 4 dígitos');
       if (pinLid && !/^\d{4}$/.test(pinLid)) return toast('El código del líder debe ser de 4 dígitos');
       if (pinSec && pinSec === pinLid) return toast('El secretario y el líder necesitan códigos distintos');
-      const cambios = { lider_nombre: nomLid };
+      const cambios = { lider_nombre: nomLid, activo: $('activo-'+id).checked };
       if (pinSec) cambios.pin = pinSec;
       if (pinLid) cambios.pin_lider = pinLid;
       sv.disabled = true;

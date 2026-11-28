@@ -4,8 +4,26 @@
 // La credencial vive en la variable de entorno DATABASE_URL (Vercel).
 // =========================================================
 import { neon } from '@neondatabase/serverless';
+import { createHmac } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const sql = neon(process.env.DATABASE_URL);
+
+// Zona horaria de la sociedad (República Dominicana, UTC-4 todo el año).
+// Se puede cambiar con la variable de entorno ZONA_HORARIA en Vercel.
+const ZONA = process.env.ZONA_HORARIA || 'America/Santo_Domingo';
+// Secreto para guardar los PINs cifrados (HMAC-SHA256). Va SOLO en Vercel,
+// nunca en el código. Si falta, los PINs siguen funcionando pero se guardan
+// sin cifrar (ver DEPLOY.md).
+const PIN_SECRET = process.env.PIN_SECRET || '';
+// PIN de directiva que venía de fábrica en schema.sql (es público en GitHub):
+// mientras siga activo, la directiva puede entrar solo para cambiarlo.
+const PIN_DIRECTIVA_FABRICA = '2468';
+// Límite de intentos: 10 fallos seguidos bloquean ese dispositivo/red 15 minutos.
+const MAX_FALLOS = 10, BLOQUEO_MIN = 15;
+
+// Máximo de integrantes por equipo (diseño 2027: células de hasta 10).
+const CAPACIDAD_MAX = 10;
 
 const PUNTOS = { asistencia: 10, puntualidad: 10, reto: 15, visita: 15 };
 const PUNTOS_LOGRO = { colaboracion: 10, dinamica: 15, proyecto: 20, actividad: 15 };
@@ -23,14 +41,36 @@ const pActividad = (pct) => (pct > 50 ? PUNTOS_LOGRO.actividad : 0);
 const pLogro = (l) => (l.tipo === 'actividad' ? pActividad(Number(l.porcentaje) || 0) : (PUNTOS_LOGRO[l.tipo] || 0));
 
 const uid = (p) => `${p}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-const todayISO = () => new Date().toISOString().slice(0, 10);
-function nowHora() {
-  const d = new Date(); let h = d.getHours(), m = d.getMinutes();
-  const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12;
-  return `${h}:${String(m).padStart(2, '0')}${ap}`;
+/* ---------- Fecha y hora en la zona de la sociedad ---------- */
+function partesZona(d = new Date()) {
+  const p = {};
+  new Intl.DateTimeFormat('en-CA', { timeZone: ZONA, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short' })
+    .formatToParts(d).forEach(x => { p[x.type] = x.value; });
+  return p;
 }
+const todayISO = () => { const p = partesZona(); return `${p.year}-${p.month}-${p.day}`; };
+function nowHora() {
+  const p = partesZona(); let h = Number(p.hour); const m = p.minute;
+  const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12;
+  return `${h}:${m}${ap}`;
+}
+const DOW = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+// Resta días a una fecha 'YYYY-MM-DD' sin depender de la zona del servidor.
+function restarDias(iso, n) {
+  const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10);
+}
+const isoDe = (f) => (f instanceof Date ? f.toISOString().slice(0, 10) : String(f || '').slice(0, 10));
+
+// IP de quien llama, aislada por petición (para el límite de intentos).
+const als = new AsyncLocalStorage();
+const ctx = { get ip() { return (als.getStore() || {}).ip || 'desconocida'; } };
 
 export default async function handler(req, res) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'desconocida').split(',')[0].trim();
+  return als.run({ ip }, () => manejar(req, res));
+}
+
+async function manejar(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -54,30 +94,50 @@ export default async function handler(req, res) {
     if (req.method === 'POST') {
       const b = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
       switch (b.accion) {
+        // ---- Públicas ----
+        case 'enviar_feedback':         return res.json(await enviarFeedback(b));
+        case 'crear_equipo':            return res.json(await crearEquipo(b));
+        // ---- Login (cuentan para el límite de intentos) ----
         case 'verificar_pin_equipo':    return res.json(await verificarPinEquipo(b.pin));
         case 'verificar_pin_lider':     return res.json(await verificarPinLider(b.pin));
+        case 'verificar_pin_validador': return res.json(await loginDirectiva(b.pin));
+        // ---- Líder (su código; el servidor deduce su grupo) ----
         case 'interacciones_lider':     return res.json(await interaccionesLider(b.pin));
-        case 'interacciones_directiva': return res.json(await interaccionesDirectiva(b.pin));
         case 'registrar_interaccion':   return res.json(await registrarInteraccion(b));
         case 'actualizar_interaccion':  return res.json(await actualizarInteraccion(b));
         case 'registrar_actividad':     return res.json(await registrarActividad(b));
         case 'eliminar_actividad':      return res.json(await eliminarActividad(b));
         case 'fijar_hora_oracion':      return res.json(await fijarHoraOracion(b));
-        case 'verificar_pin_validador': return res.json({ ok: await verificarPinValidador(b.pin) });
-        case 'crear_equipo':            return res.json(await crearEquipo(b));
-        case 'actualizar_equipo':       return res.json(await actualizarEquipo(b));
-        case 'registrar_secretario':    return res.json(await registrarSecretario(b));
-        case 'validar_punto':           return res.json(await validarPunto(b));
-        case 'confirmar_logro':         return res.json(await confirmarLogro(b));
-        case 'deshacer_punto':          return res.json(await deshacerPunto(b));
-        case 'deshacer_logro':          return res.json(await deshacerLogro(b));
-        case 'finalizar_validacion':    return res.json(await finalizarValidacion(b.registro_id));
-        case 'reabrir_registro':        return res.json(await reabrirRegistro(b.registro_id));
-        case 'otorgar_punto_extra':     return res.json(await otorgarPuntoExtra(b));
-        case 'crear_reto':              return res.json(await crearReto(b));
-        case 'enviar_feedback':         return res.json(await enviarFeedback(b));
-        default:                        return res.json({ error: 'accion desconocida: ' + b.accion });
+        // ---- Secretario (PIN del equipo; el servidor deduce el equipo) ----
+        case 'registrar_secretario': {
+          const eq = await equipoPorPin(b.pin_auth);
+          if (eq.error) return res.json(eq);
+          return res.json(await registrarSecretario({ ...b, equipo_id: eq.id }));
+        }
+        // ---- Directiva: cambiar su PIN (permitido aunque siga el de fábrica) ----
+        case 'cambiar_pin_directiva':   return res.json(await cambiarPinDirectiva(b));
+        case 'interacciones_directiva': {
+          const auth = await exigirDirectiva(b.pin);
+          return res.json(auth.error ? auth : await interaccionesDirectiva(b.pin));
+        }
       }
+      // ---- Directiva (PIN de directiva obligatorio, en "pin_auth" para no
+      //      confundirlo con el PIN de equipo que se está editando) ----
+      const SOLO_DIRECTIVA = {
+        actualizar_equipo: () => actualizarEquipo(b),
+        validar_punto: () => validarPunto(b),
+        confirmar_logro: () => confirmarLogro(b),
+        deshacer_punto: () => deshacerPunto(b),
+        deshacer_logro: () => deshacerLogro(b),
+        finalizar_validacion: () => finalizarValidacion(b.registro_id),
+        reabrir_registro: () => reabrirRegistro(b.registro_id),
+        otorgar_punto_extra: () => otorgarPuntoExtra(b),
+        crear_reto: () => crearReto(b)
+      };
+      if (!SOLO_DIRECTIVA[b.accion]) return res.json({ error: 'accion desconocida: ' + b.accion });
+      const auth = await exigirDirectiva(b.pin_auth);
+      if (auth.error) return res.json(auth);
+      return res.json(await SOLO_DIRECTIVA[b.accion]());
     }
     return res.status(405).json({ error: 'método no permitido' });
   } catch (err) {
@@ -157,11 +217,12 @@ async function ranking(tipo) {
   const equipos = await equiposPublicos();
   const regs = await sql`SELECT equipo_id, total_puntos, fecha FROM registros WHERE estado = 'validado'`;
   const ext = await sql`SELECT equipo_id, puntos, fecha FROM puntos_extra`;
-  const now = new Date();
-  let desde = new Date(2000, 0, 1);
-  if (tipo === 'semanal') { desde = new Date(now); desde.setHours(0, 0, 0, 0); desde.setDate(desde.getDate() - desde.getDay()); }
-  else if (tipo === 'mensual') { desde = new Date(now.getFullYear(), now.getMonth(), 1); }
-  const inWin = (f) => new Date(f) >= desde;
+  // Ventanas en la zona de la sociedad: la semana empieza el domingo.
+  const hoy = todayISO();
+  let desde = '2000-01-01';
+  if (tipo === 'semanal') desde = restarDias(hoy, DOW[partesZona().weekday] || 0);
+  else if (tipo === 'mensual') desde = hoy.slice(0, 8) + '01';
+  const inWin = (f) => isoDe(f) >= desde;
   const tabla = equipos.map(e => {
     let pts = 0;
     regs.forEach(r => { if (r.equipo_id === e.id && inWin(r.fecha)) pts += (r.total_puntos || 0); });
@@ -173,56 +234,165 @@ async function ranking(tipo) {
   return tabla;
 }
 
-/* ===================== PIN ===================== */
+/* ===================== PIN y permisos =====================
+   El navegador NO decide quién puede qué: cada acción que escribe manda su PIN
+   y aquí se comprueba el rol. Los PINs se guardan cifrados (HMAC con PIN_SECRET)
+   y los fallos seguidos bloquean temporalmente el dispositivo/red. */
+const formatoPin = (pin) => /^\d{4,8}$/.test(String(pin == null ? '' : pin));
+const cifrar = (pin) => (PIN_SECRET ? 'h1$' + createHmac('sha256', PIN_SECRET).update(String(pin)).digest('hex') : String(pin));
+// Valores con los que un PIN puede estar guardado: cifrado, o en texto plano (datos antiguos).
+const formasPin = (pin) => [...new Set([cifrar(pin), String(pin)])];
+const dosFormas = (pin) => [cifrar(pin), String(pin)];
+
+let intentosLista = false;
+async function ensureIntentos() {
+  if (intentosLista) return;
+  await sql`CREATE TABLE IF NOT EXISTS intentos_login (ip TEXT PRIMARY KEY, fallos INT DEFAULT 0, ultimo TIMESTAMPTZ DEFAULT now())`;
+  intentosLista = true;
+}
+async function bloqueado() {
+  await ensureIntentos();
+  const r = (await sql`SELECT fallos, ultimo FROM intentos_login WHERE ip = ${ctx.ip} LIMIT 1`)[0];
+  if (!r) return false;
+  const minutos = (Date.now() - new Date(r.ultimo).getTime()) / 60000;
+  if (minutos >= BLOQUEO_MIN) { await sql`DELETE FROM intentos_login WHERE ip = ${ctx.ip}`; return false; }
+  return r.fallos >= MAX_FALLOS;
+}
+async function registrarFallo() {
+  await ensureIntentos();
+  await sql`INSERT INTO intentos_login (ip, fallos, ultimo) VALUES (${ctx.ip}, 1, now())
+            ON CONFLICT (ip) DO UPDATE SET fallos = intentos_login.fallos + 1, ultimo = now()`;
+}
+async function limpiarFallos() { await ensureIntentos(); await sql`DELETE FROM intentos_login WHERE ip = ${ctx.ip}`; }
+const MSG_BLOQUEO = { error: `Demasiados intentos fallidos. Espera ${BLOQUEO_MIN} minutos e inténtalo de nuevo.`, bloqueado: true };
+
+// Comprueba un PIN con límite de intentos. `buscar` devuelve el resultado o null.
+async function conLimite(pin, buscar) {
+  if (await bloqueado()) return MSG_BLOQUEO;
+  const r = formatoPin(pin) ? await buscar(String(pin)) : null;
+  if (!r) { await registrarFallo(); return null; }
+  await limpiarFallos();
+  return r;
+}
+
+async function equipoConPin(pin, columna) {
+  const [a, b] = dosFormas(pin);
+  const r = columna === 'pin_lider'
+    ? await sql`SELECT * FROM equipos WHERE (pin_lider = ${a} OR pin_lider = ${b}) AND activo = TRUE LIMIT 1`
+    : await sql`SELECT * FROM equipos WHERE (pin = ${a} OR pin = ${b}) AND activo = TRUE LIMIT 1`;
+  const eq = r[0]; if (!eq) return null;
+  // Migración silenciosa: si estaba en texto plano y hay secreto, se guarda cifrado.
+  if (PIN_SECRET && eq[columna] === String(pin)) {
+    if (columna === 'pin_lider') await sql`UPDATE equipos SET pin_lider = ${cifrar(pin)} WHERE id = ${eq.id}`;
+    else await sql`UPDATE equipos SET pin = ${cifrar(pin)} WHERE id = ${eq.id}`;
+  }
+  return eq;
+}
+const publicoEquipo = (e) => ({ id: e.id, nombre: e.nombre, inicial: e.inicial, color: e.color, color_text: e.color_text, grito: e.grito, versiculo: e.versiculo, lider_nombre: e.lider_nombre });
+
 async function verificarPinEquipo(pin) {
-  const r = await sql`SELECT id,nombre,inicial,color,color_text,grito,versiculo FROM equipos WHERE pin = ${String(pin)} AND activo = TRUE LIMIT 1`;
-  return r[0] ? { ok: true, equipo: r[0] } : { ok: false };
+  const eq = await conLimite(pin, (p) => equipoConPin(p, 'pin'));
+  if (eq && eq.error) return eq;
+  return eq ? { ok: true, equipo: publicoEquipo(eq) } : { ok: false };
 }
 async function verificarPinLider(pin) {
-  const r = await sql`SELECT id,nombre,inicial,color,color_text,grito,versiculo,lider_nombre FROM equipos WHERE pin_lider = ${String(pin)} AND activo = TRUE LIMIT 1`;
-  return r[0] ? { ok: true, equipo: r[0] } : { ok: false };
+  const eq = await conLimite(pin, (p) => equipoConPin(p, 'pin_lider'));
+  if (eq && eq.error) return eq;
+  return eq ? { ok: true, equipo: publicoEquipo(eq) } : { ok: false };
 }
+// Para acciones del secretario: devuelve el equipo o un error.
+async function equipoPorPin(pin) {
+  const eq = await conLimite(pin, (p) => equipoConPin(p, 'pin'));
+  if (eq && eq.error) return eq;
+  return eq || { error: 'PIN del equipo inválido. Vuelve a entrar.' };
+}
+
+// PIN de directiva: true/false sin contar intentos (uso interno).
+async function pinDirectivaCorrecto(pin) {
+  if (!formatoPin(pin)) return false;
+  const r = (await sql`SELECT valor FROM config WHERE clave = 'pin_validador' LIMIT 1`)[0];
+  if (!r) return false;
+  const ok = formasPin(pin).includes(String(r.valor));
+  if (ok && PIN_SECRET && String(r.valor) === String(pin))
+    await sql`UPDATE config SET valor = ${cifrar(pin)} WHERE clave = 'pin_validador'`;
+  return ok;
+}
+const esPinFabrica = (pin) => String(pin) === PIN_DIRECTIVA_FABRICA;
+const verificarPinValidador = pinDirectivaCorrecto; // nombre usado por el resto del archivo
+
+async function loginDirectiva(pin) {
+  const ok = await conLimite(pin, async (p) => (await pinDirectivaCorrecto(p)) || null);
+  if (ok && ok.error) return ok;
+  return { ok: !!ok, debe_cambiar: !!ok && esPinFabrica(pin) };
+}
+async function exigirDirectiva(pin) {
+  const ok = await conLimite(pin, async (p) => (await pinDirectivaCorrecto(p)) || null);
+  if (ok && ok.error) return ok;
+  if (!ok) return { error: 'PIN de directiva inválido. Vuelve a entrar.' };
+  if (esPinFabrica(pin)) return { error: 'Primero cambia el PIN de directiva (el de fábrica es público).', debe_cambiar: true };
+  return { ok: true };
+}
+async function cambiarPinDirectiva(b) {
+  const ok = await conLimite(b.pin, async (p) => (await pinDirectivaCorrecto(p)) || null);
+  if (ok && ok.error) return ok;
+  if (!ok) return { error: 'El PIN actual no es correcto' };
+  const nuevo = String(b.nuevo || '');
+  if (!/^\d{6,8}$/.test(nuevo)) return { error: 'El nuevo PIN de directiva debe tener de 6 a 8 dígitos' };
+  if (esPinFabrica(nuevo) || /^(\d)\1+$/.test(nuevo) || '0123456789'.includes(nuevo) || '9876543210'.includes(nuevo))
+    return { error: 'Ese PIN es demasiado fácil de adivinar, elige otro' };
+  if (await pinEnUso(nuevo)) return { error: 'Ese PIN ya lo usa un equipo o líder, elige otro' };
+  await sql`UPDATE config SET valor = ${cifrar(nuevo)} WHERE clave = 'pin_validador'`;
+  return { ok: true };
+}
+
 // Un PIN identifica a UNA persona/rol: no puede repetirse entre secretarios, líderes ni la directiva.
 async function pinEnUso(pin) {
   pin = String(pin);
-  if (await verificarPinValidador(pin)) return true;
-  const r = await sql`SELECT 1 FROM equipos WHERE pin = ${pin} OR pin_lider = ${pin} LIMIT 1`;
+  if (await pinDirectivaCorrecto(pin)) return true;
+  const [a, b] = dosFormas(pin);
+  const r = await sql`SELECT 1 FROM equipos WHERE pin = ${a} OR pin = ${b} OR pin_lider = ${a} OR pin_lider = ${b} LIMIT 1`;
   return r.length > 0;
-}
-async function verificarPinValidador(pin) {
-  const r = await sql`SELECT valor FROM config WHERE clave = 'pin_validador' LIMIT 1`;
-  return !!r[0] && String(r[0].valor) === String(pin);
 }
 
 /* ===================== Escrituras ===================== */
+// Cualquiera puede proponer un equipo desde la pantalla del secretario, pero
+// queda INACTIVO (no sale en el ranking ni puede registrar) hasta que la
+// directiva lo active.
 async function crearEquipo(b) {
+  if (!String(b.nombre || '').trim()) return { error: 'Ponle un nombre al equipo' };
+  if (!formatoPin(b.pin)) return { error: 'El PIN debe tener de 4 a 8 dígitos' };
   if (await pinEnUso(b.pin)) return { error: 'Ese PIN ya está en uso, elige otro' };
   const id = uid('eq');
-  const inicial = (b.nombre || '?').charAt(0).toUpperCase();
+  const nombre = String(b.nombre).trim().slice(0, 40);
+  const inicial = nombre.charAt(0).toUpperCase();
+  const miembros = (Array.isArray(b.miembros) ? b.miembros : []).map(n => String(n || '').trim().slice(0, 60)).filter(Boolean).slice(0, CAPACIDAD_MAX);
   await sql`INSERT INTO equipos (id,nombre,inicial,color,color_text,pin,capacidad_max,activo,grito,versiculo,creado_secretario)
-            VALUES (${id}, ${b.nombre}, ${inicial}, ${b.color || '#1A3A8F'}, NULL, ${String(b.pin)}, ${b.capacidad_max || 7}, TRUE, ${b.grito || ''}, ${b.versiculo || ''}, TRUE)`;
-  for (const n of (b.miembros || [])) {
-    if (n) await sql`INSERT INTO miembros (id,equipo_id,nombre,es_visita,veces_visita,fecha_union) VALUES (${uid('mb')}, ${id}, ${n}, FALSE, 0, ${todayISO()})`;
+            VALUES (${id}, ${nombre}, ${inicial}, ${b.color || '#1A3A8F'}, NULL, ${cifrar(b.pin)}, ${CAPACIDAD_MAX}, FALSE, ${String(b.grito || '').slice(0, 80)}, ${String(b.versiculo || '').slice(0, 60)}, TRUE)`;
+  for (const n of miembros) {
+    await sql`INSERT INTO miembros (id,equipo_id,nombre,es_visita,veces_visita,fecha_union) VALUES (${uid('mb')}, ${id}, ${n}, FALSE, 0, ${todayISO()})`;
   }
-  return { ok: true, id };
+  return { ok: true, id, pendiente_activacion: true };
 }
 async function actualizarEquipo(b) {
   const cur = (await sql`SELECT * FROM equipos WHERE id = ${b.id} LIMIT 1`)[0];
   if (!cur) return { error: 'equipo no encontrado' };
   const v = (k, d) => (b[k] != null ? b[k] : d);
-  if (b.pin != null && String(b.pin) !== cur.pin && await pinEnUso(b.pin))
+  if (b.pin != null && !formatoPin(b.pin)) return { error: 'El PIN del secretario debe tener de 4 a 8 dígitos' };
+  if (b.pin_lider != null && !formatoPin(b.pin_lider)) return { error: 'El código del líder debe tener de 4 a 8 dígitos' };
+  if (b.pin != null && b.pin_lider != null && String(b.pin) === String(b.pin_lider)) return { error: 'El secretario y el líder necesitan códigos distintos' };
+  if (b.pin != null && !formasPin(b.pin).includes(cur.pin || '') && await pinEnUso(b.pin))
     return { error: 'Ese PIN ya está en uso, elige otro' };
-  if (b.pin_lider != null && String(b.pin_lider) !== (cur.pin_lider || '') && await pinEnUso(b.pin_lider))
+  if (b.pin_lider != null && !formasPin(b.pin_lider).includes(cur.pin_lider || '') && await pinEnUso(b.pin_lider))
     return { error: 'Ese código ya está en uso, elige otro' };
   await sql`UPDATE equipos SET
               nombre = ${v('nombre', cur.nombre)},
               color = ${v('color', cur.color)},
               grito = ${v('grito', cur.grito)},
               versiculo = ${v('versiculo', cur.versiculo)},
-              pin = ${b.pin != null ? String(b.pin) : cur.pin},
-              pin_lider = ${b.pin_lider != null ? String(b.pin_lider) : cur.pin_lider},
+              pin = ${b.pin != null ? cifrar(b.pin) : cur.pin},
+              pin_lider = ${b.pin_lider != null ? cifrar(b.pin_lider) : cur.pin_lider},
               lider_nombre = ${v('lider_nombre', cur.lider_nombre)},
-              activo = ${b.activo != null ? b.activo : cur.activo}
+              activo = ${b.activo != null ? !!b.activo : cur.activo}
             WHERE id = ${b.id}`;
   return { ok: true };
 }
@@ -363,7 +533,10 @@ async function crearReto(b) {
 }
 
 async function enviarFeedback(b) {
-  await sql`INSERT INTO feedback (id,rating,comentario,fecha) VALUES (${uid('fb')}, ${Number(b.rating) || 0}, ${b.comentario || ''}, ${todayISO()})`;
+  const rating = Math.round(Number(b.rating));
+  if (!(rating >= 1 && rating <= 5)) return { error: 'Elige de 1 a 5 estrellas' };
+  const comentario = String(b.comentario || '').trim().slice(0, 1000);
+  await sql`INSERT INTO feedback (id,rating,comentario,fecha) VALUES (${uid('fb')}, ${rating}, ${comentario}, ${todayISO()})`;
   return { ok: true };
 }
 
@@ -399,7 +572,8 @@ function mapActividad(r) {
 async function equipoDeLider(pin) {
   if (!pin) return null;
   await ensureInteracciones();
-  return (await sql`SELECT id, nombre, lider_nombre, hora_oracion FROM equipos WHERE pin_lider = ${String(pin)} AND activo = TRUE LIMIT 1`)[0] || null;
+  const eq = await conLimite(pin, (p) => equipoConPin(p, 'pin_lider'));
+  return eq && !eq.error ? eq : null;
 }
 async function interaccionesLider(pin) {
   const eq = await equipoDeLider(pin); if (!eq) return { error: 'código de líder inválido' };
@@ -440,7 +614,7 @@ async function actualizarInteraccion(b) {
   const it = (await sql`SELECT * FROM interacciones WHERE id = ${b.id} LIMIT 1`)[0];
   if (!it) return { error: 'registro no encontrado' };
   const eq = await equipoDeLider(b.pin);
-  const esDirectiva = !eq && await verificarPinValidador(b.pin);
+  const esDirectiva = !eq && !!(await exigirDirectiva(b.pin)).ok;
   if (!esDirectiva && !(eq && eq.id === it.equipo_id)) return { error: 'sin permiso' };
   const estado = b.estado === 'atendida' ? 'atendida' : 'abierta';
   await sql`UPDATE interacciones SET estado = ${estado}, atendida_en = ${estado === 'atendida' ? todayISO() : null} WHERE id = ${it.id}`;

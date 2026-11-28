@@ -21,7 +21,8 @@ en Vercel.
    Guárdala, la necesitarás en el Paso 4.
 3. Abre el **SQL Editor** de Neon, pega TODO el contenido de **`schema.sql`** y
    ejecútalo. Esto crea las tablas y carga los datos demo (6 equipos, el reto y el
-   PIN de administrador `2468`, que puedes cambiar luego en la tabla `config`).
+   PIN de administrador de fábrica `2468`). La primera vez que entres como
+   directiva con `2468`, la app te obligará a elegir un PIN nuevo de 6 a 8 dígitos.
 
 ---
 
@@ -50,7 +51,13 @@ prefieres hacerlo tú: sube esta carpeta completa a un repo nuevo de GitHub.
    - **Name:** `DATABASE_URL`
    - **Value:** la *connection string* de Neon del Paso 1.
    - Marca los tres entornos (Production, Preview, Development).
-2. Ahora sí: **Deploy**.
+2. Agrega también **`PIN_SECRET`**: una frase larga y aleatoria que solo tú conozcas
+   (por ejemplo 30+ letras y números). Sirve para guardar los PINs **cifrados** en
+   Neon. **No la cambies después**: si cambia, todos los PINs dejan de funcionar y
+   habría que volver a asignarlos. Si no la pones, la app funciona igual pero los
+   PINs quedan guardados sin cifrar.
+3. (Opcional) **`ZONA_HORARIA`**: por defecto `America/Santo_Domingo`.
+4. Ahora sí: **Deploy**.
 
 > Alternativa de un clic: en Vercel, pestaña **Storage → Connect / Create →
 > Postgres (Neon)** crea/enlaza la base y agrega `DATABASE_URL` automáticamente.
@@ -79,14 +86,26 @@ el **código QR**.
 ## Notas
 - **Cambios en el código:** cada vez que hagas commit a GitHub, Vercel redepliega
   automáticamente. No hay que “re‑publicar” a mano.
-- **Zona horaria:** las fechas se calculan en UTC. Si el cambio de día a medianoche
-  afecta el corte de “esta semana”, lo ajustamos con una variable de zona horaria.
-- **PIN de administrador:** está en la tabla `config` (`pin_validador`). Cámbialo por
-  uno tuyo desde el SQL Editor de Neon.
+- **Zona horaria:** fechas, horas y cortes del ranking (semana de domingo a sábado,
+  mes) se calculan en hora de República Dominicana (`America/Santo_Domingo`).
+  Se cambia con `ZONA_HORARIA` en Vercel y `ZONA_HORARIA` en `config.js`.
+- **Nombre del proyecto (marca):** se cambia en **un solo lugar**, `config.js` →
+  `MARCA.nombre` (y `destacar`, la letra dorada del logo). Aparte, cambia el
+  nombre del ícono en `manifest.json`.
+- **PIN de administrador:** se cambia desde la app: Directiva → Equipos →
+  *Cambiar PIN de directiva* (6 a 8 dígitos).
 - **Respaldo:** Neon guarda historial/branches de la base; puedes exportar cuando
   quieras.
-- **Seguridad:** la app pública (QR) no expone los PINs; la verificación se hace en
-  el servidor. Comparte el acceso de directiva/secretario solo con quien corresponda.
+- **Seguridad:**
+  - El servidor comprueba el PIN y el rol en **cada** acción que escribe
+    (directiva, secretario, líder). La pantalla de PIN ya no es la única barrera.
+  - Con `PIN_SECRET`, los PINs se guardan cifrados. Los PINs viejos en texto
+    plano se cifran solos la próxima vez que alguien entra con ellos.
+  - Tras **10 PINs equivocados seguidos** desde la misma red, esa red queda
+    bloqueada 15 minutos. Ojo: en el Wi‑Fi de la iglesia todos comparten red.
+  - Los equipos creados desde la pantalla del secretario quedan **inactivos**
+    hasta que la directiva los active (Directiva → Equipos → Editar).
+  - Comparte el acceso de directiva/secretario solo con quien corresponda.
 
 ---
 

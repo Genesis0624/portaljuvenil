@@ -127,7 +127,17 @@ ALTER TABLE equipos   ADD COLUMN IF NOT EXISTS pin_lider    TEXT;
 ALTER TABLE equipos   ADD COLUMN IF NOT EXISTS lider_nombre TEXT;
 ALTER TABLE registros ADD COLUMN IF NOT EXISTS detalle      JSONB DEFAULT '{}'::jsonb;
 
+-- Intentos fallidos de PIN por red/dispositivo (límite de intentos).
+-- La API también la crea sola si no existe.
+CREATE TABLE IF NOT EXISTS intentos_login (
+  ip     TEXT PRIMARY KEY,
+  fallos INT DEFAULT 0,
+  ultimo TIMESTAMPTZ DEFAULT now()
+);
+
 -- ---------- Datos iniciales (solo si están vacías) ----------
+-- PIN de directiva de FÁBRICA. Es público (está en este archivo), así que la
+-- app solo deja entrar con él para cambiarlo por uno nuevo de 6 a 8 dígitos.
 INSERT INTO config (clave, valor) VALUES ('pin_validador', '2468')
   ON CONFLICT (clave) DO NOTHING;
 
