@@ -16,6 +16,19 @@
 
   const STORE_KEY = 'imparable_v5';
 
+  /* ---------- Fecha en la zona de la sociedad (config.js → ZONA_HORARIA) ---------- */
+  function zona() { return (window.IMPARABLE_CONFIG && window.IMPARABLE_CONFIG.ZONA_HORARIA) || 'America/Santo_Domingo'; }
+  // 'YYYY-MM-DD' de una fecha según la zona de la sociedad (no la del dispositivo).
+  function fechaZona(d) {
+    try { return new Intl.DateTimeFormat('en-CA', { timeZone: zona(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(d); }
+    catch (e) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+  }
+  function diaSemanaZona(d) {
+    try { return { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[new Intl.DateTimeFormat('en-US', { timeZone: zona(), weekday: 'short' }).format(d)]; }
+    catch (e) { return d.getDay(); }
+  }
+  function restarDias(iso, n) { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); }
+
   const COLORES = [
     { hex: '#D4A017', nombre: 'Dorado' }, { hex: '#1A3A8F', nombre: 'Azul' },
     { hex: '#C9614A', nombre: 'Rojo' }, { hex: '#2EB872', nombre: 'Verde' },
@@ -136,7 +149,7 @@
     });
   }
 
-  function hoyISO() { try { return new Date().toISOString().slice(0, 10); } catch (e) { return '2026-01-01'; } }
+  function hoyISO() { return fechaZona(new Date()); }
 
   /* ---------- Cache + modo ---------- */
   let cache = null;
@@ -157,6 +170,10 @@
     const res = await fetch(apiUrl() + '?' + qs, { headers: { 'Accept': 'application/json' } });
     return res.json();
   }
+  /* ---------- Sesión: PIN con el que se entró (solo en memoria) ----------
+     El servidor comprueba el PIN en CADA acción que escribe; por eso las
+     escrituras de directiva y secretario lo mandan automáticamente. */
+  const sesion = { directiva: '', equipo: '', debeCambiar: false, error: '' };
   async function remotePost(accion, payload) {
     const res = await fetch(apiUrl(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -179,14 +196,20 @@
     };
   }
   // Escritura remota estándar: POST -> refresca cache -> devuelve respuesta.
-  async function remoteWrite(accion, payload) {
-    const r = await remotePost(accion, payload);
-    if (r && r.error) return r;
+  // `pin` = PIN de la sesión (directiva o secretario); viaja como pin_auth.
+  async function remoteWrite(accion, payload, pin) {
+    const r = await remotePost(accion, pin != null ? Object.assign({}, payload, { pin_auth: pin }) : payload);
+    if (r && r.error) {
+      // Avisa a la página (p. ej. para mostrar un mensaje) sin romper el flujo.
+      try { window.dispatchEvent(new CustomEvent('imparable:error', { detail: r.error })); } catch (e) {}
+      return r;
+    }
     await refreshCache();
     return r || { ok: true };
   }
 
   /* ---------- Motor de puntaje (§5) ---------- */
+  const CAPACIDAD_MAX = 10; // diseño 2027: células de hasta 10
   const PUNTOS = { asistencia: 10, puntualidad: 10, reto: 15, visita: 15 };
   const PUNTOS_LOGRO = { colaboracion: 10, dinamica: 15, proyecto: 20, actividad: 15 };
   const LOGRO_LABEL = {
@@ -208,12 +231,12 @@
     (reg.logros || []).forEach(l => { if (l.confirmado) t += (l.puntos != null ? l.puntos : pLogro(l)); });
     return t;
   }
+  // Ventanas en la zona de la sociedad; la semana empieza el domingo (igual que el servidor).
   function inWindow(fechaStr, tipo) {
     if (tipo === 'acumulado' || !fechaStr) return true;
-    let f; try { f = new Date(fechaStr + 'T00:00:00'); } catch (e) { return true; }
-    const now = new Date();
-    if (tipo === 'semanal') { const s = new Date(now); s.setHours(0,0,0,0); s.setDate(s.getDate() - s.getDay()); return f >= s; }
-    if (tipo === 'mensual') { const s = new Date(now.getFullYear(), now.getMonth(), 1); return f >= s; }
+    const f = String(fechaStr).slice(0, 10), now = new Date(), hoy = fechaZona(now);
+    if (tipo === 'semanal') return f >= restarDias(hoy, diaSemanaZona(now));
+    if (tipo === 'mensual') return f >= hoy.slice(0, 8) + '01';
     return true;
   }
 
@@ -221,7 +244,7 @@
   let _counter = 0;
   function next() { _counter += 1; return _counter; }
   function nowHora() {
-    try { const d = new Date(); let h = d.getHours(), m = d.getMinutes(); const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12; return h + ':' + String(m).padStart(2, '0') + ap; }
+    try { const p = new Intl.DateTimeFormat('en-GB', { timeZone: zona(), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date()).split(':'); let h = Number(p[0]), m = Number(p[1]); const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12; return h + ':' + String(m).padStart(2, '0') + ap; }
     catch (e) { return '—'; }
   }
 
@@ -234,10 +257,10 @@
     let id = (nombre || '').toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, '').slice(0, 14) || ('eq' + d.equipos.length);
     if (d.equipos.some(e => e.id === id)) id += '-' + next();
     if (pinEnUsoLocal(pin)) return { error: 'Ese PIN ya está en uso, elige otro' };
-    const eq = { id, nombre, inicial: (nombre || '?').charAt(0).toUpperCase(), color: color || '#1A3A8F', pin, capacidad_max: capacidad_max || 7, activo: true, grito: grito || '', versiculo: versiculo || '', creado_por_secretario: true };
-    d.equipos.push(eq); d.miembros[id] = (miembros || []).filter(Boolean);
+    const eq = { id, nombre, inicial: (nombre || '?').charAt(0).toUpperCase(), color: color || '#1A3A8F', pin, capacidad_max: CAPACIDAD_MAX, activo: false, grito: grito || '', versiculo: versiculo || '', creado_por_secretario: true };
+    d.equipos.push(eq); d.miembros[id] = (miembros || []).filter(Boolean).slice(0, CAPACIDAD_MAX);
     d.base_puntos[id] = { semanal: 0, mensual: 0, acumulado: 0 };
-    persist(); return eq;
+    persist(); return Object.assign({ pendiente_activacion: true }, eq);
   }
   function _actualizarEquipo(id, cambios) {
     const d = db(); const eq = d.equipos.find(e => e.id === id); if (!eq) return null;
@@ -520,7 +543,7 @@
     indicadoresEquipo(equipoId) { return indicadores(db(), equipoId); },
     seguimientoEquipo(equipoId, interacciones) { return seguimiento(db(), equipoId, interacciones); },
     vidaEquipo(equipoId, actividades) { return vidaEquipo(db(), equipoId, actividades); },
-    hoyLocal() { return fechaLocal(new Date()); },
+    hoyLocal() { return fechaZona(new Date()); },
     tipoInteraccionLabel: (t) => ({ visita: 'Visita', contacto: 'Contacto', necesidad: 'Necesidad identificada' }[t] || t),
 
     /* ---- seguimiento privado (requiere código de líder o PIN de directiva) ---- */
@@ -559,62 +582,91 @@
     calc: { asistencia: pAsistencia, puntualidad: pPuntualidad, reto: pReto, visita: (n) => pVisita(n, db()), actividad: pActividad, logro: pLogro },
 
     /* ---- login (async) ---- */
+    // Último error de login (p. ej. bloqueo por demasiados intentos), para mostrarlo.
+    ultimoError() { return sesion.error; },
+    // true si la directiva entró con el PIN de fábrica y debe cambiarlo antes de seguir.
+    debeCambiarPinDirectiva() { return sesion.debeCambiar; },
     async verificarPinEquipo(pin) {
-      if (backendMode()) { const r = await remotePost('verificar_pin_equipo', { pin }); return (r && r.ok) ? r.equipo : null; }
-      return db().equipos.find(e => e.pin === pin && e.activo) || null;
+      sesion.error = '';
+      if (backendMode()) {
+        const r = await remotePost('verificar_pin_equipo', { pin });
+        if (r && r.error) sesion.error = r.error;
+        if (r && r.ok) { sesion.equipo = pin; return r.equipo; }
+        return null;
+      }
+      const eq = db().equipos.find(e => e.pin === pin && e.activo) || null;
+      if (eq) sesion.equipo = pin; return eq;
     },
     async verificarPinLider(pin) {
-      if (backendMode()) { const r = await remotePost('verificar_pin_lider', { pin }); return (r && r.ok) ? r.equipo : null; }
+      sesion.error = '';
+      if (backendMode()) { const r = await remotePost('verificar_pin_lider', { pin }); if (r && r.error) sesion.error = r.error; return (r && r.ok) ? r.equipo : null; }
       return db().equipos.find(e => e.pin_lider && e.pin_lider === pin && e.activo) || null;
     },
     async verificarPinValidador(pin) {
-      if (backendMode()) { const r = await remotePost('verificar_pin_validador', { pin }); return !!(r && r.ok); }
-      return db().config.pin_validador === pin;
+      sesion.error = ''; sesion.debeCambiar = false;
+      let ok;
+      if (backendMode()) {
+        const r = await remotePost('verificar_pin_validador', { pin });
+        if (r && r.error) sesion.error = r.error;
+        ok = !!(r && r.ok); sesion.debeCambiar = !!(r && r.debe_cambiar);
+      } else ok = db().config.pin_validador === pin;
+      if (ok) sesion.directiva = pin;
+      return ok;
+    },
+    async cambiarPinDirectiva(nuevo) {
+      if (!/^\d{6,8}$/.test(String(nuevo || ''))) return { error: 'El nuevo PIN de directiva debe tener de 6 a 8 dígitos' };
+      if (backendMode()) {
+        const r = await remotePost('cambiar_pin_directiva', { pin: sesion.directiva, nuevo });
+        if (r && r.ok) { sesion.directiva = nuevo; sesion.debeCambiar = false; }
+        return r;
+      }
+      if (pinEnUsoLocal(nuevo)) return { error: 'Ese PIN ya lo usa un equipo o líder, elige otro' };
+      db().config.pin_validador = nuevo; persist(); sesion.directiva = nuevo; sesion.debeCambiar = false; return { ok: true };
     },
 
     /* ---- escrituras (async) ---- */
     async crearEquipo(payload) {
-      if (backendMode()) { const r = await remotePost('crear_equipo', payload); if (r && r.error) return r; await refreshCache(); return db().equipos.find(e => e.id === r.id) || { error: 'No se pudo crear el equipo' }; }
+      if (backendMode()) { const r = await remotePost('crear_equipo', payload); if (r && r.error) return r; await refreshCache(); const eq = db().equipos.find(e => e.id === r.id); return eq ? Object.assign({ pendiente_activacion: true }, eq) : { error: 'No se pudo crear el equipo' }; }
       return _crearEquipo(payload);
     },
     async actualizarEquipo(id, cambios) {
-      if (backendMode()) return remoteWrite('actualizar_equipo', Object.assign({ id }, cambios));
+      if (backendMode()) return remoteWrite('actualizar_equipo', Object.assign({ id }, cambios), sesion.directiva);
       return _actualizarEquipo(id, cambios);
     },
     async registrarSecretario(payload) {
-      if (backendMode()) return remoteWrite('registrar_secretario', payload);
+      if (backendMode()) return remoteWrite('registrar_secretario', payload, sesion.equipo);
       return _registrarSecretario(payload);
     },
     async validarPunto(registroId, criterio, ajuste) {
-      if (backendMode()) return remoteWrite('validar_punto', { registro_id: registroId, criterio, valor_ajustado: ajuste });
+      if (backendMode()) return remoteWrite('validar_punto', { registro_id: registroId, criterio, valor_ajustado: ajuste }, sesion.directiva);
       return _validarPunto(registroId, criterio, ajuste);
     },
     async deshacerPunto(registroId, criterio) {
-      if (backendMode()) return remoteWrite('deshacer_punto', { registro_id: registroId, criterio });
+      if (backendMode()) return remoteWrite('deshacer_punto', { registro_id: registroId, criterio }, sesion.directiva);
       return _deshacerPunto(registroId, criterio);
     },
     async confirmarLogro(registroId, idx, opt) {
-      if (backendMode()) return remoteWrite('confirmar_logro', { registro_id: registroId, indice: idx, cumplido: opt ? opt.cumplido : true, porcentaje: opt ? opt.porcentaje : undefined });
+      if (backendMode()) return remoteWrite('confirmar_logro', { registro_id: registroId, indice: idx, cumplido: opt ? opt.cumplido : true, porcentaje: opt ? opt.porcentaje : undefined }, sesion.directiva);
       return _confirmarLogro(registroId, idx, opt);
     },
     async deshacerLogro(registroId, idx) {
-      if (backendMode()) return remoteWrite('deshacer_logro', { registro_id: registroId, indice: idx });
+      if (backendMode()) return remoteWrite('deshacer_logro', { registro_id: registroId, indice: idx }, sesion.directiva);
       return _deshacerLogro(registroId, idx);
     },
     async finalizarValidacion(registroId) {
-      if (backendMode()) return remoteWrite('finalizar_validacion', { registro_id: registroId });
+      if (backendMode()) return remoteWrite('finalizar_validacion', { registro_id: registroId }, sesion.directiva);
       return _finalizarValidacion(registroId);
     },
     async reabrirRegistro(id) {
-      if (backendMode()) return remoteWrite('reabrir_registro', { registro_id: id });
+      if (backendMode()) return remoteWrite('reabrir_registro', { registro_id: id }, sesion.directiva);
       return _reabrirRegistro(id);
     },
     async otorgarPuntoExtra(payload) {
-      if (backendMode()) return remoteWrite('otorgar_punto_extra', payload);
+      if (backendMode()) return remoteWrite('otorgar_punto_extra', payload, sesion.directiva);
       return _otorgarPuntoExtra(payload);
     },
     async crearReto(payload) {
-      if (backendMode()) return remoteWrite('crear_reto', payload);
+      if (backendMode()) return remoteWrite('crear_reto', payload, sesion.directiva);
       return _crearReto(payload);
     },
     async enviarFeedback(payload) {

@@ -20,7 +20,7 @@
       <div class="ab-right"></div>
     </header>
     <div class="pin-screen" style="padding-top:20px">
-      <div class="brand">IMP<span>A</span>RABLE</div>
+      <div class="brand"><span data-marca>IMP<span>A</span>RABLE</span></div>
       <p class="sub">Ingresa tu código de líder</p>
       <div class="pin-dots" id="pin-dots"><span class="d"></span><span class="d"></span><span class="d"></span><span class="d"></span></div>
       <div class="keypad" id="keypad"></div>
@@ -154,7 +154,7 @@
     if (pin.length === 4) {
       const eq = await API.verificarPinLider(pin);
       if (eq) { codigo = pin; equipo = Object.assign({}, eq, API.equipo(eq.id) || {}); aplicarDatos(await API.datosLider(codigo)); abrirPanel(); }
-      else { $('pin-dots').classList.add('err'); setTimeout(()=>{ $('pin-dots').classList.remove('err'); pin=''; paintDots(); }, 450); }
+      else { if (API.ultimoError()) toast(API.ultimoError()); $('pin-dots').classList.add('err'); setTimeout(()=>{ $('pin-dots').classList.remove('err'); pin=''; paintDots(); }, 450); }
     }
   });
 
